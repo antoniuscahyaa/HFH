@@ -1,1 +1,99 @@
+name: Build APK
 
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Siapkan proyek (ekstrak app.zip bila ada)
+        run: |
+          if [ -f app.zip ]; then
+            rm -rf _app && mkdir _app && unzip -q app.zip -d _app
+            if [ ! -f _app/package.json ] && [ "$(ls -A _app | wc -l)" = "1" ]; then
+              echo "APP=_app/$(ls -A _app)" >> "$GITHUB_ENV"
+            else
+              echo "APP=_app" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "APP=." >> "$GITHUB_ENV"
+          fi
+
+      - name: Siapkan keystore (dari secret, atau file keystore di repo)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          for v in KEYSTORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+            if [ -z "${!v}" ]; then echo "::error::Secret $v belum diisi"; exit 1; fi
+          done
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "Keystore diambil dari secret KEYSTORE_BASE64"
+          else
+            F=$(find . -maxdepth 3 \( -name '*.jks' -o -name '*.keystore' -o -name '*.p12' \) -not -path '*/node_modules/*' | head -1)
+            if [ -z "$F" ]; then
+              echo "::error::Keystore tidak ditemukan. Upload file .jks/.keystore ke repo (repo harus PRIVATE) atau isi secret KEYSTORE_BASE64."
+              exit 1
+            fi
+            cp "$F" "$KS"
+            echo "Keystore diambil dari file repo: $F"
+          fi
+          echo "KS_PATH=$KS" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependensi
+        working-directory: ${{ env.APP }}
+        run: npm install
+
+      - name: Tambah platform Android
+        working-directory: ${{ env.APP }}
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Build APK release (belum bertanda tangan)
+        working-directory: ${{ env.APP }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Tanda tangani APK
+        working-directory: ${{ env.APP }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          UNSIGNED=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out HFH-Formasi.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --print-certs HFH-Formasi.apk
+          rm -f "$KS_PATH"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HFH-Formasi-APK
+          path: ${{ env.APP }}/HFH-Formasi.apk
